@@ -278,8 +278,19 @@ export default function App({ user, allowedBrands, portal, showAdmin, onBack }) 
     finally { setLoading(false); loadAbortRef.current = null }
   }, [fromDate, toDate, filterValues, portal.id, portal.name, restrictValues, hasDateFilter, user])
 
+  const dlCancelRef = useRef(false)
+  const dlExportIdRef = useRef(null)
+  const handleCancelDownload = useCallback(() => {
+    dlCancelRef.current = true
+    const id = dlExportIdRef.current
+    if (id) fetch(`/permissions-api/export/cancel?export_id=${encodeURIComponent(id)}`, { method: 'POST' }).catch(() => {})
+    setDlState(null)
+  }, [])
+
   const handleDownload = useCallback(async () => {
     const exportId = window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`
+    dlCancelRef.current = false
+    dlExportIdRef.current = exportId
     setDlState({ phase: 'preparing', pct: 0, rows: 0, files: 0, serverStatus: 'starting' })
     setError(null)
     try {
@@ -296,6 +307,7 @@ export default function App({ user, allowedBrands, portal, showAdmin, onBack }) 
       let unknownPolls = 0
       while (true) {
         await new Promise(resolve => setTimeout(resolve, 1500))
+        if (dlCancelRef.current) return
         const statusRes = await fetch(`/permissions-api/export/status?export_id=${encodeURIComponent(exportId)}`)
         const status = await statusRes.json()
         if (!statusRes.ok) throw new Error(status.error || `Server error ${statusRes.status}`)
@@ -317,6 +329,7 @@ export default function App({ user, allowedBrands, portal, showAdmin, onBack }) 
                 : 'waiting for a free slot - other exports are running')
             : status.status,
         } : prev)
+        if (status.status === 'cancelled') { setDlState(null); return }
         if (status.status === 'failed') throw new Error(status.error || 'Export failed')
         if (status.status === 'ready') break
       }
@@ -358,7 +371,7 @@ export default function App({ user, allowedBrands, portal, showAdmin, onBack }) 
         hrs_saved: portal.config?.hours ?? null,
       })
     } catch (e) {
-      setError(`Download failed: ${e.message}`)
+      if (!dlCancelRef.current) setError(`Download failed: ${e.message}`)
       setDlState(null)
     }
   }, [fromDate, toDate, filterValues, portal.id, restrictValues, activeCount])
@@ -612,6 +625,9 @@ export default function App({ user, allowedBrands, portal, showAdmin, onBack }) 
                   {dlState.phase === 'saving'      && 'Check your browser downloads bar'}
                 </span>
               </div>
+              {dlState.phase === 'preparing' && (
+                <button className="btn-cancel" style={{ marginTop: 8 }} onClick={handleCancelDownload}>Cancel download</button>
+              )}
               <div className="dl-progress-track">
                 <div className="dl-progress-fill" style={
                   dlState.phase === 'preparing' || (dlState.phase === 'downloading' && dlState.pct === 0)

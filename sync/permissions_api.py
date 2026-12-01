@@ -15,6 +15,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import traceback
 import zipfile
 from datetime import datetime
@@ -69,6 +70,23 @@ def _cleanup_stale_export_zips():
 _cleanup_stale_export_zips()
 
 _export_waiting = []  # export ids queued for a slot, in order
+_export_cancelled = set()
+EXPORT_ABANDON_SEC = _env_int('EXPORT_ABANDON_SEC', 300, 60)  # no status poll for this long => browser is gone
+_EXPORT_ACTIVE = ('queued', 'waiting', 'starting', 'querying', 'extracting')
+
+
+class ExportCancelled(Exception):
+    pass
+
+
+def _export_check_alive(export_id):
+    """Stop an export that the user cancelled or whose browser stopped polling."""
+    with _export_progress_lock:
+        if export_id in _export_cancelled:
+            raise ExportCancelled('cancelled')
+        last = _export_progress.get(export_id, {}).get('last_poll')
+    if last is not None and time.time() - last > EXPORT_ABANDON_SEC:
+        raise ExportCancelled('abandoned')
 EXPORT_ZIP_MAX_AGE_SEC = _env_int('EXPORT_ZIP_MAX_AGE_MIN', 120, 10) * 60
 
 
@@ -1994,6 +2012,7 @@ def _write_cursor_to_zip(cursor, export_id, ctx, tmp_path):
         try:
             csv_out, writer = _open_csv_part(zf, ctx, part)
             while True:
+                _export_check_alive(export_id)
                 batch = cursor.fetchmany(EXPORT_FETCH_BATCH_SIZE)
                 if not batch:
                     break
@@ -2024,11 +2043,19 @@ def _write_export_zip(export_id, ctx):
     with _export_progress_lock:
         _export_waiting.append(export_id)
     _set_export_progress(export_id, status='waiting', rows=0, files=0)
-    _export_slots.acquire()
+    try:
+        while not _export_slots.acquire(timeout=2):
+            _export_check_alive(export_id)
+    except ExportCancelled:
+        with _export_progress_lock:
+            if export_id in _export_waiting:
+                _export_waiting.remove(export_id)
+        raise
     with _export_progress_lock:
         if export_id in _export_waiting:
             _export_waiting.remove(export_id)
     try:
+        _export_check_alive(export_id)
         conn = _fab_conn()
         try:
             cursor = conn.cursor()
@@ -2041,7 +2068,14 @@ def _write_export_zip(export_id, ctx):
                                              dir=EXPORT_TMP_DIR, delete=False) as tmp:
                 tmp_path = tmp.name
 
-            total_rows, part = _write_cursor_to_zip(cursor, export_id, ctx, tmp_path)
+            try:
+                total_rows, part = _write_cursor_to_zip(cursor, export_id, ctx, tmp_path)
+            except Exception:
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+                raise
         finally:
             try:
                 conn.close()
@@ -2065,9 +2099,14 @@ def _run_export_job(export_id, ctx):
             path=tmp_path,
             filename=f"{ctx['file_stem']}.zip",
         )
+    except ExportCancelled as e:
+        _set_export_progress(export_id, status='cancelled', error=f'Export {e}')
     except Exception as e:
         _set_export_progress(export_id, status='failed', error=str(e))
         print("Export job failed:", traceback.format_exc(), flush=True)
+    finally:
+        with _export_progress_lock:
+            _export_cancelled.discard(export_id)
 
 
 @app.route('/export/start', methods=['GET'])
@@ -2077,8 +2116,17 @@ def export_start():
         if not export_id:
             return jsonify({'error': 'export_id is required'}), 400
         ctx = _export_context(request.args)
+        owner = g.get('user_email')
+        with _export_progress_lock:
+            # A new export replaces this user's earlier unfinished ones (closed tabs, repeat clicks)
+            if owner:
+                for eid, st in _export_progress.items():
+                    if eid != export_id and st.get('owner') == owner and st.get('status') in _EXPORT_ACTIVE:
+                        _export_cancelled.add(eid)
+            if len(_export_waiting) >= 25:
+                return jsonify({'error': 'The export queue is full right now. Please try again in a few minutes.'}), 429
         _set_export_progress(export_id, status='queued', rows=0, files=0, portal_id=ctx['portal_id'],
-                             owner=g.get('user_email'))
+                             owner=owner, last_poll=time.time())
         worker = _threading.Thread(target=_run_export_job, args=(export_id, ctx), daemon=True)
         worker.start()
         return jsonify({'status': 'queued', 'export_id': export_id})
@@ -2090,6 +2138,31 @@ def export_start():
         _set_export_progress(request.args.get('export_id', '').strip(), status='failed', error=str(e))
         print("Export start failed:", traceback.format_exc(), flush=True)
         return jsonify({'error': str(e)}), 500
+
+
+@app.route('/export/cancel', methods=['POST', 'GET'])
+def export_cancel():
+    export_id = request.args.get('export_id', '').strip()
+    if not export_id:
+        return jsonify({'error': 'export_id is required'}), 400
+    with _export_progress_lock:
+        status = _export_progress.get(export_id)
+        if not status:
+            return jsonify({'status': 'unknown'})
+        if status.get('owner') and g.get('user_email') != status['owner']:
+            return jsonify({'error': 'This export belongs to another user'}), 403
+        st = status.get('status')
+        if st in _EXPORT_ACTIVE:
+            _export_cancelled.add(export_id)
+        path = status.get('path') if st == 'ready' else None
+        if st == 'ready':
+            _export_progress.pop(export_id, None)
+    if path:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+    return jsonify({'status': 'cancelled'})
 
 
 @app.route('/export/file', methods=['GET'])
@@ -2154,8 +2227,12 @@ def export_status():
         return jsonify({'status': 'unknown', 'rows': 0, 'files': 0})
     if status.get('owner') and g.get('user_email') != status['owner']:
         return jsonify({'error': 'This export belongs to another user'}), 403
+    with _export_progress_lock:
+        if export_id in _export_progress:
+            _export_progress[export_id]['last_poll'] = time.time()
     status.pop('path', None)
     status.pop('owner', None)
+    status.pop('last_poll', None)
     if status.get('status') == 'waiting':
         with _export_progress_lock:
             try:
