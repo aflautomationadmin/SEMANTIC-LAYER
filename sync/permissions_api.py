@@ -71,7 +71,10 @@ _cleanup_stale_export_zips()
 
 _export_waiting = []  # export ids queued for a slot, in order
 _export_cancelled = set()
-EXPORT_ABANDON_SEC = _env_int('EXPORT_ABANDON_SEC', 300, 60)  # no status poll for this long => browser is gone
+# A browser that stops polling is only treated as gone after a long time: background or sleeping
+# tabs are throttled/frozen, and people legitimately keep working while an export runs.
+EXPORT_ABANDON_WAIT_SEC = _env_int('EXPORT_ABANDON_WAIT_SEC', 1800, 60)   # still queued
+EXPORT_ABANDON_RUN_SEC = _env_int('EXPORT_ABANDON_RUN_SEC', 7200, 300)    # already running
 _EXPORT_ACTIVE = ('queued', 'waiting', 'starting', 'querying', 'extracting')
 
 
@@ -79,13 +82,14 @@ class ExportCancelled(Exception):
     pass
 
 
-def _export_check_alive(export_id):
+def _export_check_alive(export_id, waiting=False):
     """Stop an export that the user cancelled or whose browser stopped polling."""
     with _export_progress_lock:
         if export_id in _export_cancelled:
             raise ExportCancelled('cancelled')
         last = _export_progress.get(export_id, {}).get('last_poll')
-    if last is not None and time.time() - last > EXPORT_ABANDON_SEC:
+    limit = EXPORT_ABANDON_WAIT_SEC if waiting else EXPORT_ABANDON_RUN_SEC
+    if last is not None and time.time() - last > limit:
         raise ExportCancelled('abandoned')
 EXPORT_ZIP_MAX_AGE_SEC = _env_int('EXPORT_ZIP_MAX_AGE_MIN', 120, 10) * 60
 
@@ -2045,7 +2049,7 @@ def _write_export_zip(export_id, ctx):
     _set_export_progress(export_id, status='waiting', rows=0, files=0)
     try:
         while not _export_slots.acquire(timeout=2):
-            _export_check_alive(export_id)
+            _export_check_alive(export_id, waiting=True)
     except ExportCancelled:
         with _export_progress_lock:
             if export_id in _export_waiting:
@@ -2118,10 +2122,13 @@ def export_start():
         ctx = _export_context(request.args)
         owner = g.get('user_email')
         with _export_progress_lock:
-            # A new export replaces this user's earlier unfinished ones (closed tabs, repeat clicks)
+            # A repeat click on the same portal replaces this user's earlier export that is still
+            # waiting in the queue. Running exports, and exports for other portals, are left alone.
             if owner:
                 for eid, st in _export_progress.items():
-                    if eid != export_id and st.get('owner') == owner and st.get('status') in _EXPORT_ACTIVE:
+                    if (eid != export_id and st.get('owner') == owner
+                            and st.get('portal_id') == ctx['portal_id']
+                            and st.get('status') in ('queued', 'waiting')):
                         _export_cancelled.add(eid)
             if len(_export_waiting) >= 25:
                 return jsonify({'error': 'The export queue is full right now. Please try again in a few minutes.'}), 429
