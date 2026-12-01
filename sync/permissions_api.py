@@ -624,8 +624,8 @@ def _build_where(from_date, to_date, filters, text_filters,
         col = col.upper()
         if col not in allowed_cols:
             continue
-        if col in restrict_map and restrict_map[col]:
-            continue  # already applied above
+        # A user's own filter on a restricted column narrows within their allowed values:
+        # the restriction above is always applied too, so the result is the intersection.
         want_blank = '__blank__' in values
         non_blank  = [v for v in values if v != '__blank__']
         parts = []

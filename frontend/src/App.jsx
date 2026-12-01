@@ -62,7 +62,7 @@ function buildExportUrl(portalId, fromDate, toDate, restrictValues, filterValues
 }
 
 // ── Multi-select dropdown ────────────────────────────────────────────────
-function MultiDropdown({ portalId, column, fromDate, toDate, restrictValues, selected, onChange }) {
+function MultiDropdown({ portalId, column, fromDate, toDate, restrictValues, selected, onChange, staticOptions }) {
   const [open, setOpen]         = useState(false)
   const [options, setOptions]   = useState([])
   const [hasBlank, setHasBlank] = useState(false)
@@ -80,6 +80,7 @@ function MultiDropdown({ portalId, column, fromDate, toDate, restrictValues, sel
   }, [])
 
   useEffect(() => {
+    if (staticOptions) { setOptions(staticOptions); setHasBlank(false); setFetched(true); return }
     if (!open || fetched) return
     setLoading(true)
     const params = new URLSearchParams({ portal_id: portalId, column, from_date: fromDate, to_date: toDate })
@@ -93,7 +94,7 @@ function MultiDropdown({ portalId, column, fromDate, toDate, restrictValues, sel
       .then(data => { setOptions(data.values || []); setHasBlank(!!data.has_blank); setFetched(true) })
       .catch(() => setOptions([]))
       .finally(() => setLoading(false))
-  }, [open, fetched, portalId, column, fromDate, toDate])
+  }, [open, fetched, portalId, column, fromDate, toDate, staticOptions])
 
   const toggle  = v => onChange(selected.includes(v) ? selected.filter(x => x !== v) : [...selected, v])
   const visible = options.filter(o => !search || String(o).toLowerCase().includes(search.toLowerCase()))
@@ -492,15 +493,16 @@ export default function App({ user, allowedBrands, portal, showAdmin, onBack }) 
               {groupFilters(activeGroup).map(({ key, label, type }) => (
                 <div key={key} className="f-cell">
                   <label className="f-label">{label}</label>
-                  {/* Row-restrict col is locked for restricted users */}
-                  {restrictCols.includes(String(key).toUpperCase()) && restrictMap[String(key).toUpperCase()]?.length > 0 ? (
-                    <div className="brand-chips-locked">
-                      {restrictMap[String(key).toUpperCase()].map(b => <span key={b} className="brand-chip">{b}</span>)}
-                    </div>
-                  ) : type === 'dropdown' ? (
+                  {/* Restricted column: optional dropdown limited to the user's allowed values
+                      (the server always enforces the restriction) */}
+                  {type === 'dropdown' ? (
                     <MultiDropdown
                       portalId={portal.id}
                       column={key}
+                      staticOptions={
+                        restrictCols.includes(String(key).toUpperCase()) && restrictMap[String(key).toUpperCase()]?.length > 0
+                          ? restrictMap[String(key).toUpperCase()] : undefined
+                      }
                       fromDate={fromDate}
                       toDate={toDate}
                       restrictValues={restrictValues}
